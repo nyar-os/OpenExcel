@@ -163,59 +163,39 @@ export function isContractedCode(code: string): code is OpenExcelErrorCode {
     return Object.prototype.hasOwnProperty.call(paramSpecs, code);
 }
 
+/** How an inbound wire failure classifies before it becomes an error. */
+type WireResolution =
+    | { readonly kind: 'known'; readonly code: OpenExcelErrorCode; readonly params: OpenExcelErrorParams }
+    | { readonly kind: 'unknown-code'; readonly code: string | null }
+    | { readonly kind: 'malformed'; readonly code: OpenExcelErrorCode };
+
 /**
- * Resolves one code and payload into a discriminated failure.
+ * Classifies one inbound code and payload.
  *
- * Unknown codes and malformed payloads land on `binding/failure`, keeping the
- * original code and text as payload instead of guessing at parameters. That
- * fallback is itself structured, so every branch stays exhaustive.
+ * A known code with a matching payload is `known`. A code outside the contract
+ * stays `unknown-code`, never dressed up as a known code. A known code whose
+ * payload breaks the frozen shape is `malformed`. Only {@link OpenExcelError.fromWire}
+ * turns a resolution into an instance, so no caller supplies a code of its own.
  */
-export function failureFrom(code: string, message: string, payload: unknown): OpenExcelFailure {
+function resolveWire(code: unknown, payload: unknown): WireResolution {
+    if (typeof code !== 'string') {
+        return { kind: 'unknown-code', code: null };
+    }
+    if (!isContractedCode(code)) {
+        return { kind: 'unknown-code', code };
+    }
     const parsed = parseErrorParams(code, payload);
     if (parsed.ok) {
-        return { code: code as OpenExcelErrorCode, params: parsed.params } as OpenExcelFailure;
+        return { kind: 'known', code, params: parsed.params };
     }
-    return { code: 'binding/failure', params: { reason: message, code } };
+    return { kind: 'malformed', code };
 }
 
 /** Options accepted by {@link OpenExcelError}. */
 export interface OpenExcelErrorOptions {
     readonly recoverable?: boolean;
     readonly details?: OpenExcelErrorDetails;
-    readonly params?: unknown;
     readonly cause?: unknown;
-}
-
-/**
- * Payload the class derives when a caller omits one.
- *
- * Codes whose shape is only a `reason` take the message; codes whose shape is a
- * locator take it from `details`. Codes that address an object by `kind`/`id`
- * (or by `path`, `operation`) must supply `params` explicitly, and an omission
- * stays unstructured so the failure surfaces as `binding/failure` instead of a
- * half-filled payload.
- */
-function defaultParams(code: string, message: string, details: OpenExcelErrorDetails): unknown {
-    switch (code) {
-        case 'session/argument-invalid':
-        case 'format/invalid':
-        case 'io/failure':
-        case 'binding/failure':
-            return { reason: message };
-        case 'capability/not-implemented':
-            return details.feature === undefined ? undefined : { feature: details.feature };
-        case 'format/unsupported':
-            return details.format === undefined ? undefined : { format: details.format };
-        case 'document/revision-conflict':
-            return details.revision === undefined ? undefined : { actual: details.revision };
-        case 'session/disposed':
-        case 'session/budget-exceeded':
-        case 'workbook/not-found':
-        case 'io/target-exists':
-            return {};
-        default:
-            return undefined;
-    }
 }
 
 /** Every failure thrown or rejected by this package. */
@@ -227,11 +207,11 @@ export class OpenExcelError extends Error {
     /** Optional locators (`revision`, `sheetId`, `cell`, `format`, `feature`). */
     readonly details: OpenExcelErrorDetails;
 
-    constructor(code: string, message: string, options: OpenExcelErrorOptions = {}) {
+    /** Only the factories and {@link NotImplementedError} may build one. */
+    protected constructor(failure: OpenExcelFailure, message: string, options: OpenExcelErrorOptions = {}) {
         super(message, options.cause === undefined ? undefined : { cause: options.cause });
         this.name = 'OpenExcelError';
-        const params = options.params ?? defaultParams(code, message, options.details ?? {});
-        this.failure = failureFrom(code, message, params);
+        this.failure = failure;
         this.recoverable = options.recoverable ?? false;
         this.details = Object.freeze({ ...options.details });
     }
@@ -245,6 +225,87 @@ export class OpenExcelError extends Error {
     get params(): OpenExcelErrorParams {
         return this.failure.params;
     }
+
+    /**
+     * Wraps one failure reported by the native binding.
+     *
+     * The code decides the branch: a known code is validated against its frozen
+     * payload, a code outside the contract stays an independent unknown branch,
+     * and a payload that breaks its shape is malformed. Both of the latter land
+     * on the structured `binding/failure` code while keeping the original code
+     * and text as payload, so no branch depends on prose.
+     */
+    static fromWire(
+        code: unknown,
+        message: string,
+        payload?: unknown,
+        options: OpenExcelErrorOptions = {},
+    ): OpenExcelError {
+        const resolved = resolveWire(code, payload);
+        let failure: OpenExcelFailure;
+        if (resolved.kind === 'known') {
+            failure = { code: resolved.code, params: resolved.params } as OpenExcelFailure;
+        } else if (resolved.code === null) {
+            failure = { code: 'binding/failure', params: { reason: message } };
+        } else {
+            failure = { code: 'binding/failure', params: { reason: message, code: resolved.code } };
+        }
+        return new OpenExcelError(failure, renderErrorCopy(failure.code, failure.params, message), options);
+    }
+
+    /** A local request whose input violates the declared contract. */
+    static argumentInvalid(reason: string, options: OpenExcelErrorOptions = {}): OpenExcelError {
+        return new OpenExcelError({ code: 'session/argument-invalid', params: { reason } }, reason, options);
+    }
+
+    /** The session was disposed and cannot serve another call. */
+    static sessionDisposed(message: string, options: OpenExcelErrorOptions = {}): OpenExcelError {
+        return new OpenExcelError({ code: 'session/disposed', params: {} }, message, options);
+    }
+
+    /** No handle is open for this workbook identity in the session. */
+    static workbookNotOpen(id: string, options: OpenExcelErrorOptions = {}): OpenExcelError {
+        return new OpenExcelError(
+            { code: 'workbook/not-found', params: {} },
+            `workbook \`${id}\` is not open in this session`,
+            options,
+        );
+    }
+
+    /** The requested output format is not offered by this build. */
+    static unsupportedFormat(
+        format: string,
+        message: string,
+        options: OpenExcelErrorOptions = {},
+    ): OpenExcelError {
+        return new OpenExcelError(
+            { code: 'format/unsupported', params: { format } },
+            message,
+            { ...options, details: { ...options.details, format } },
+        );
+    }
+
+    /** A declared capability is not wired in this build. */
+    static notImplemented(
+        feature: string,
+        message = `\`${feature}\` is not implemented yet`,
+        options: OpenExcelErrorOptions = {},
+    ): OpenExcelError {
+        return new OpenExcelError(
+            { code: 'capability/not-implemented', params: { feature } },
+            message,
+            { ...options, details: { ...options.details, feature } },
+        );
+    }
+
+    /** A local failure outside the native contract, kept structured. */
+    static bindingFailure(reason: string, options: OpenExcelErrorOptions = {}): OpenExcelError {
+        return new OpenExcelError(
+            { code: 'binding/failure', params: { reason } },
+            renderErrorCopy('binding/failure', { reason }, reason),
+            options,
+        );
+    }
 }
 
 /**
@@ -256,7 +317,10 @@ export class OpenExcelError extends Error {
  */
 export class NotImplementedError extends OpenExcelError {
     constructor(feature: string, message = `\`${feature}\` is not implemented yet`) {
-        super('capability/not-implemented', message, { recoverable: false, details: { feature }, params: { feature } });
+        super({ code: 'capability/not-implemented', params: { feature } }, message, {
+            recoverable: false,
+            details: { feature },
+        });
         this.name = 'NotImplementedError';
     }
 }

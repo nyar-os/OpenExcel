@@ -32,7 +32,7 @@ use boost_fs::{OverwritePolicy, PublishOptions, publish_bytes_with_options};
 use document_spreadsheet_formula::error::params::ObjectKind;
 use serde_json::{Map, Value, json};
 
-pub use error::ServiceError;
+pub use error::{ArgumentReason, FormatInvalidReason, IoFailureReason, IoWriteReason, ServiceError};
 
 use model::{CellRange, CellValue, NamedRange, PROJECT_FORMAT, PROJECT_VERSION, Project, Sheet, SheetColumn, SheetRow};
 
@@ -132,7 +132,7 @@ pub fn open(path: &Path) -> Result<Value, ServiceError> {
         "xlsx" | "xlsm" => xlsx::read_project(&path.display().to_string(), &bytes, title)?,
         "csv" | "tsv" => {
             let text =
-                String::from_utf8(bytes).map_err(|_| ServiceError::invalid(&extension, "the file is not valid UTF-8"))?;
+                String::from_utf8(bytes).map_err(|_| ServiceError::invalid(&extension, FormatInvalidReason::NotUtf8))?;
             csv::project_from_csv(title, &text, if extension == "tsv" { '\t' } else { ',' })
         }
         "" => return Err(ServiceError::unsupported("unknown")),
@@ -145,12 +145,15 @@ pub fn open(path: &Path) -> Result<Value, ServiceError> {
 
 fn read_project_json(bytes: &[u8]) -> Result<Project, ServiceError> {
     let mut project: Project = serde_json::from_slice(bytes)
-        .map_err(|error| ServiceError::invalid("oexcel", format!("the project JSON cannot be parsed: {error}")))?;
+        .map_err(|error| ServiceError::invalid("oexcel", FormatInvalidReason::cannot_parse(error.to_string())))?;
     if project.format != PROJECT_FORMAT {
-        return Err(ServiceError::invalid("oexcel", format!("unexpected format tag `{}`", project.format)));
+        return Err(ServiceError::invalid("oexcel", FormatInvalidReason::unexpected_tag(project.format.clone())));
     }
     if project.version != PROJECT_VERSION {
-        return Err(ServiceError::invalid("oexcel", format!("unsupported project version {}", project.version)));
+        return Err(ServiceError::invalid(
+            "oexcel",
+            FormatInvalidReason::UnsupportedVersion { version: u64::from(project.version) },
+        ));
     }
     project.normalize();
     Ok(project)
@@ -160,7 +163,7 @@ fn read_project_json(bytes: &[u8]) -> Result<Project, ServiceError> {
 pub fn save(handle: u64, path: &Path, overwrite: bool) -> Result<Value, ServiceError> {
     let (project, revision) = store::with(handle, |entry| (entry.project.clone(), entry.revision))?;
     let mut bytes = serde_json::to_vec_pretty(&project)
-        .map_err(|error| ServiceError::invalid("oexcel", format!("the project cannot be serialized: {error}")))?;
+        .map_err(|error| ServiceError::invalid("oexcel", FormatInvalidReason::cannot_serialize(error.to_string())))?;
     bytes.push(b'\n');
     write_file(path, &bytes, overwrite)?;
     store::with_mut(handle, |entry| entry.path = Some(path.to_path_buf()))?;
@@ -222,7 +225,7 @@ pub fn export(handle: u64, format: &str, target: &Path, overwrite: bool) -> Resu
         ),
         "json" => (
             serde_json::to_vec_pretty(&json_projection(&project))
-                .map_err(|error| ServiceError::invalid("json", error.to_string()))?,
+                .map_err(|error| ServiceError::invalid("json", FormatInvalidReason::cannot_serialize(error.to_string())))?,
             Vec::new(),
             false,
         ),
@@ -303,7 +306,7 @@ pub fn cell(handle: u64, request: &Value) -> Result<Value, ServiceError> {
             .ok_or_else(|| missing_sheet(key))?;
         let address = request.get("address").and_then(Value::as_str).unwrap_or("").trim();
         let (row, column) = reference::parse_reference(address)
-            .ok_or_else(|| ServiceError::argument(format!("`{address}` is not an A1 cell reference")))?;
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(address, "an A1 cell reference")))?;
         Ok(match sheet.cell(row, column) {
             Some(cell) => json!({
                 "sheet": sheet.name,
@@ -348,9 +351,9 @@ pub fn range(handle: u64, request: &Value) -> Result<Value, ServiceError> {
             .ok_or_else(|| missing_sheet(key))?;
         let text = request.get("range").and_then(Value::as_str).unwrap_or("");
         let range = reference::parse_range(text)
-            .ok_or_else(|| ServiceError::argument(format!("`{text}` is not an A1 range such as `A1:C4`")))?;
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(text, "an A1 range such as `A1:C4`")))?;
         if u64::from(range.rows()) * u64::from(range.columns()) > 100_000 {
-            return Err(ServiceError::argument("the requested range is too large to return in one response"));
+            return Err(ServiceError::argument(ArgumentReason::too_large("the requested range")));
         }
         let rows = (range.start_row..=range.end_row)
             .map(|row| {
@@ -383,7 +386,7 @@ pub fn find(handle: u64, request: &Value) -> Result<Value, ServiceError> {
             .get("query")
             .and_then(Value::as_str)
             .filter(|query| !query.is_empty())
-            .ok_or_else(|| ServiceError::argument("`find` needs a non-empty `query`"))?;
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("find", "query")))?;
         let options = request.get("options");
         let match_case = options.and_then(|options| options.get("matchCase")).and_then(Value::as_bool).unwrap_or(false);
         let search_formulas = options.and_then(|options| options.get("formulas")).and_then(Value::as_bool).unwrap_or(true);
@@ -581,18 +584,17 @@ fn css_color(value: &str) -> Option<String> {
 /// Compares a written package with the project it came from.
 fn verify_xlsx(project: &Project, bytes: &[u8]) -> Result<(), ServiceError> {
     let workbook = document_formats::import::xlsx::import_xlsx_bytes("verification", bytes)
-        .map_err(|error| ServiceError::io(format!("the written XLSX package cannot be read back: {error}")))?;
+        .map_err(|error| ServiceError::io(IoFailureReason::read_back_failed(error.to_string())))?;
     let readback = xlsx::project_from_workbook(workbook, project.title.clone());
     if readback.sheets.len() != project.sheets.len() {
-        return Err(ServiceError::io("the written XLSX package lost a sheet"));
+        return Err(ServiceError::io(IoFailureReason::LostSheet));
     }
     for (written, read) in project.sheets.iter().zip(&readback.sheets) {
         if written.cells.len() != read.cells.len() {
-            return Err(ServiceError::io(format!(
-                "the written XLSX package lost cells on sheet `{}`: expected {}, read {}",
-                written.name,
+            return Err(ServiceError::io(IoFailureReason::lost_cells(
+                written.name.clone(),
                 written.cells.len(),
-                read.cells.len()
+                read.cells.len(),
             )));
         }
         for (expected, actual) in written.cells.iter().zip(&read.cells) {
@@ -609,19 +611,15 @@ fn verify_xlsx(project: &Project, bytes: &[u8]) -> Result<(), ServiceError> {
                 || expected_value != eval::value_of(actual)
                 || expected.formula != actual.formula
             {
-                return Err(ServiceError::io(format!(
-                    "the written XLSX package changed cell `{}` on sheet `{}`",
-                    expected.reference, written.name
+                return Err(ServiceError::io(IoFailureReason::changed_cell(
+                    written.name.clone(),
+                    expected.reference.clone(),
                 )));
             }
         }
     }
     if readback.names.len() != project.names.len() {
-        return Err(ServiceError::io(format!(
-            "the written XLSX package kept {} of {} defined names",
-            readback.names.len(),
-            project.names.len()
-        )));
+        return Err(ServiceError::io(IoFailureReason::lost_names(readback.names.len(), project.names.len())));
     }
     for named in &project.names {
         let sheet_name = project.sheets.iter().find(|sheet| sheet.id == named.sheet).map(|sheet| sheet.name.clone());
@@ -631,7 +629,7 @@ fn verify_xlsx(project: &Project, bytes: &[u8]) -> Result<(), ServiceError> {
                 && readback.sheets.iter().find(|sheet| sheet.id == read.sheet).map(|sheet| sheet.name.clone()) == sheet_name
         });
         if !kept {
-            return Err(ServiceError::io(format!("the written XLSX package changed the defined name `{}`", named.name)));
+            return Err(ServiceError::io(IoFailureReason::changed_name(named.name.clone())));
         }
     }
     Ok(())
@@ -648,7 +646,7 @@ pub fn edit(handle: u64, request: &Value) -> Result<Value, ServiceError> {
         let operations = request
             .get("operations")
             .and_then(Value::as_array)
-            .ok_or_else(|| ServiceError::argument("an edit request needs an `operations` array"))?;
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("edit", "operations")))?;
         let mut project = entry.project.clone();
         let mut replacements = 0usize;
         let mut affected: Vec<Value> = Vec::new();
@@ -672,7 +670,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
     let kind = operation
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| ServiceError::argument("each operation needs an `op` field"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("an operation", "op")))?;
     let replacements = match kind {
         "workbook.setTitle" => {
             let title = operation
@@ -680,7 +678,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
-                .ok_or_else(|| ServiceError::argument("`workbook.setTitle` needs a non-empty `title`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("workbook.setTitle", "title")))?;
             project.title = title.to_owned();
             0
         }
@@ -689,7 +687,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
             let reference = operation.get("reference").and_then(Value::as_str).unwrap_or("");
             let (row, column) = reference::parse_reference(reference)
-                .ok_or_else(|| ServiceError::argument(format!("`{reference}` is not an A1 cell reference")))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(reference, "an A1 cell reference")))?;
             let formula = operation
                 .get("formula")
                 .and_then(Value::as_str)
@@ -701,7 +699,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 _ => CellValue::Empty,
             };
             if formula.is_none() && value.is_empty() {
-                return Err(ServiceError::argument("`cell.set` needs a `value` or a `formula`"));
+                return Err(ServiceError::argument(ArgumentReason::missing("cell.set", "value or formula")));
             }
             sheet.write_cell(row, column, value, formula, None);
             0
@@ -711,7 +709,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
             let reference = operation.get("reference").and_then(Value::as_str).unwrap_or("");
             let (row, column) = reference::parse_reference(reference)
-                .ok_or_else(|| ServiceError::argument(format!("`{reference}` is not an A1 cell reference")))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(reference, "an A1 cell reference")))?;
             let keep_style = operation.get("keepStyle").and_then(Value::as_bool).unwrap_or(false);
             if let Ok(index) = sheet.cells.binary_search_by_key(&(row, column), |cell| (cell.row, cell.column)) {
                 if keep_style && sheet.cells[index].style.is_some() {
@@ -731,7 +729,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
         "sheet.add" => {
             let name = required_name(operation)?;
             if project.sheets.iter().any(|sheet| sheet.name.eq_ignore_ascii_case(&name)) {
-                return Err(ServiceError::argument(format!("sheet `{name}` already exists")));
+                return Err(ServiceError::argument(ArgumentReason::already_exists("sheet", name)));
             }
             let id = project.allocate_sheet_id();
             let index =
@@ -749,7 +747,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let index = project.sheet_index(key).ok_or_else(|| missing_sheet(key))?;
             if project.sheets.iter().enumerate().any(|(other, sheet)| other != index && sheet.name.eq_ignore_ascii_case(&name))
             {
-                return Err(ServiceError::argument(format!("sheet `{name}` already exists")));
+                return Err(ServiceError::argument(ArgumentReason::already_exists("sheet", name)));
             }
             project.sheets[index].name = name;
             0
@@ -758,7 +756,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let key = operation.get("sheet").and_then(Value::as_str).unwrap_or("");
             let index = project.sheet_index(key).ok_or_else(|| missing_sheet(key))?;
             if project.sheets.len() == 1 {
-                return Err(ServiceError::argument("a workbook must keep at least one sheet"));
+                return Err(ServiceError::argument(ArgumentReason::must_keep("sheet")));
             }
             let id = project.sheets[index].id.clone();
             project.sheets.remove(index);
@@ -774,21 +772,19 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|visibility| !visibility.is_empty())
-                .ok_or_else(|| ServiceError::argument("`sheet.setVisibility` needs `visible`, `hidden` or `veryHidden`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("sheet.setVisibility", "visibility")))?;
             let visibility = match requested.to_ascii_lowercase().as_str() {
                 "visible" => model::SheetVisibility::Visible,
                 "hidden" => model::SheetVisibility::Hidden,
                 "veryhidden" => model::SheetVisibility::VeryHidden,
                 _ => {
-                    return Err(ServiceError::argument(format!(
-                        "`{requested}` is not a sheet visibility; expected `visible`, `hidden` or `veryHidden`"
-                    )));
+                    return Err(ServiceError::argument(ArgumentReason::unknown_value("sheet.setVisibility", "visibility", requested, "`visible`, `hidden` or `veryHidden`")));
                 }
             };
             if !visibility.is_visible()
                 && project.sheets.iter().enumerate().all(|(other, sheet)| other == index || !sheet.visibility.is_visible())
             {
-                return Err(ServiceError::argument("a workbook must keep at least one visible sheet"));
+                return Err(ServiceError::argument(ArgumentReason::must_keep("visible sheet")));
             }
             project.sheets[index].visibility = visibility;
             0
@@ -799,9 +795,9 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let filter = match operation.get("range") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(text)) => Some(reference::parse_range(text).ok_or_else(|| {
-                    ServiceError::argument("`sheet.setAutoFilter` needs an A1 range such as `A1:D20`, or `null` to clear it")
+                    ServiceError::argument(ArgumentReason::missing("sheet.setAutoFilter", "range"))
                 })?),
-                Some(_) => return Err(ServiceError::argument("`range` must be an A1 range string or `null`")),
+                Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("sheet.setAutoFilter", "range", "an A1 range string or `null`"))),
             };
             sheet.auto_filter = filter;
             0
@@ -812,9 +808,9 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| ServiceError::argument("`name.define` needs a non-empty `name`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("name.define", "name")))?;
             if reference::parse_reference(name).is_some() || name.contains(':') {
-                return Err(ServiceError::argument(format!("`{name}` looks like a cell reference; a defined name must not")));
+                return Err(ServiceError::argument(ArgumentReason::reserved_name(name)));
             }
             let key = operation.get("sheet").and_then(Value::as_str).unwrap_or("");
             let index = project.sheet_index(key).ok_or_else(|| missing_sheet(key))?;
@@ -822,9 +818,9 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`name.define` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("name.define", "range")))?;
             if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-                return Err(ServiceError::argument(format!("named range `{}` leaves the sheet grid", range.reference())));
+                return Err(ServiceError::argument(ArgumentReason::leaves_grid("named range", range.reference())));
             }
             let sheet_id = project.sheets[index].id.clone();
             match project.names.iter_mut().find(|named| named.name.eq_ignore_ascii_case(name)) {
@@ -843,7 +839,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| ServiceError::argument("`name.remove` needs a non-empty `name`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("name.remove", "name")))?;
             let before = project.names.len();
             project.names.retain(|named| !named.name.eq_ignore_ascii_case(name));
             if project.names.len() == before {
@@ -857,17 +853,15 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| ServiceError::argument("`name.rename` needs a non-empty `name`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("name.rename", "name")))?;
             let renamed = operation
                 .get("to")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| ServiceError::argument("`name.rename` needs a non-empty `to`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("name.rename", "to")))?;
             if reference::parse_reference(renamed).is_some() || renamed.contains(':') {
-                return Err(ServiceError::argument(format!(
-                    "`{renamed}` looks like a cell reference; a defined name must not"
-                )));
+                return Err(ServiceError::argument(ArgumentReason::reserved_name(renamed)));
             }
             let index = project
                 .names
@@ -876,7 +870,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .ok_or_else(|| ServiceError::not_found(ObjectKind::DefinedName, name))?;
             if project.names.iter().enumerate().any(|(other, named)| other != index && named.name.eq_ignore_ascii_case(renamed))
             {
-                return Err(ServiceError::argument(format!("defined name `{renamed}` already exists")));
+                return Err(ServiceError::argument(ArgumentReason::already_exists("defined name", renamed)));
             }
             project.names[index].name = renamed.to_owned();
             0
@@ -888,7 +882,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.clear` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.clear", "range")))?;
             sheet.clear_range(&range);
             0
         }
@@ -899,7 +893,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.clearContents` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.clearContents", "range")))?;
             for row in range.start_row..=range.end_row {
                 for column in range.start_column..=range.end_column {
                     if let Some(cell) = sheet.cell(row, column).cloned() {
@@ -922,9 +916,9 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.sort` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.sort", "range")))?;
             if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-                return Err(ServiceError::argument(format!("sort range `{}` leaves the sheet grid", range.reference())));
+                return Err(ServiceError::argument(ArgumentReason::leaves_grid("sort range", range.reference())));
             }
             let keys = sort_keys(operation, &range)?;
             let has_header = operation.get("hasHeader").and_then(Value::as_bool).unwrap_or(false);
@@ -932,10 +926,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             eval::recalculate(project);
             let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
             if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-                return Err(ServiceError::argument(format!(
-                    "`range.sort` cannot move rows through merged range `{}`",
-                    merged.reference()
-                )));
+                return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.sort", "move rows through", merged.reference())));
             }
             let first_row = range.start_row + u32::from(has_header);
             if first_row <= range.end_row {
@@ -977,7 +968,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.removeDuplicates` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.removeDuplicates", "range")))?;
             affected.push(json!({
                 "op": "range.removeDuplicates",
                 "sheet": project.sheet(operation.get("sheet").and_then(Value::as_str).unwrap_or(""))
@@ -994,7 +985,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.removeEmptyRows` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.removeEmptyRows", "range")))?;
             affected.push(json!({
                 "op": "range.removeEmptyRows",
                 "sheet": project.sheet(operation.get("sheet").and_then(Value::as_str).unwrap_or(""))
@@ -1011,7 +1002,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.removeEmptyColumns` needs an A1 range such as `A1:D4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.removeEmptyColumns", "range")))?;
             affected.push(json!({
                 "op": "range.removeEmptyColumns",
                 "sheet": project.sheet(operation.get("sheet").and_then(Value::as_str).unwrap_or(""))
@@ -1074,21 +1065,21 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("start")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_reference)
-                .ok_or_else(|| ServiceError::argument("`range.set` needs an A1 `start` such as `B2`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.set", "start")))?;
             let rows = operation
                 .get("rows")
                 .and_then(Value::as_array)
-                .ok_or_else(|| ServiceError::argument("`range.set` needs a `rows` matrix"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.set", "rows")))?;
             for (row_offset, row) in rows.iter().enumerate() {
                 let cells = row
                     .as_array()
-                    .ok_or_else(|| ServiceError::argument("each `range.set` row must be an array of cell inputs"))?;
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("range.set", "row", "an array of cell inputs")))?;
                 for (column_offset, input) in cells.iter().enumerate() {
                     let row = start.0.checked_add(row_offset as u32).filter(|row| *row <= 1_048_576);
                     let column = start.1.checked_add(column_offset as u32).filter(|column| *column <= 16_384);
                     let (Some(row), Some(column)) = (row, column)
                     else {
-                        return Err(ServiceError::argument("the `range.set` matrix leaves the sheet grid"));
+                        return Err(ServiceError::argument(ArgumentReason::leaves_grid("`range.set` matrix", "")));
                     };
                     let (value, formula) = range_cell_input(input)?;
                     sheet.write_cell(row, column, value, formula, None);
@@ -1103,20 +1094,20 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let rows = operation
                 .get("rows")
                 .and_then(Value::as_array)
-                .ok_or_else(|| ServiceError::argument("`range.append` needs a `rows` matrix"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.append", "rows")))?;
             let last_row =
                 sheet.cells.iter().filter(|cell| !cell.value.is_empty() || cell.formula.is_some()).map(|cell| cell.row).max();
             let start_row = last_row.map_or(origin.0, |row| row + 1).max(origin.0);
             for (row_offset, row) in rows.iter().enumerate() {
                 let cells = row
                     .as_array()
-                    .ok_or_else(|| ServiceError::argument("each `range.append` row must be an array of cell inputs"))?;
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("range.append", "row", "an array of cell inputs")))?;
                 for (column_offset, input) in cells.iter().enumerate() {
                     let row = start_row.checked_add(row_offset as u32).filter(|row| *row <= 1_048_576);
                     let column = origin.1.checked_add(column_offset as u32).filter(|column| *column <= 16_384);
                     let (Some(row), Some(column)) = (row, column)
                     else {
-                        return Err(ServiceError::argument("the `range.append` matrix leaves the sheet grid"));
+                        return Err(ServiceError::argument(ArgumentReason::leaves_grid("`range.append` matrix", "")));
                     };
                     let (value, formula) = range_cell_input(input)?;
                     sheet.write_cell(row, column, value, formula, None);
@@ -1131,9 +1122,9 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`format.set` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.set", "range")))?;
             let style = style_from_json(
-                operation.get("style").ok_or_else(|| ServiceError::argument("`format.set` needs a `style` object"))?,
+                operation.get("style").ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.set", "style")))?,
             )?;
             for row in range.start_row..=range.end_row {
                 for column in range.start_column..=range.end_column {
@@ -1162,19 +1153,16 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
                 .filter(|range| range.start_row == range.end_row && range.start_column == range.end_column)
-                .ok_or_else(|| ServiceError::argument("`format.copy` needs a one-cell `source` such as `B2`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.copy", "source")))?;
             let target = operation
                 .get("target")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`format.copy` needs an A1 `target` range such as `B2:D8`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.copy", "target")))?;
             let style = sheet
                 .cell(source.start_row, source.start_column)
                 .ok_or_else(|| {
-                    ServiceError::argument(format!(
-                        "`format.copy` found no cell at `{}` to copy formatting from",
-                        source.reference()
-                    ))
+                    ServiceError::argument(ArgumentReason::no_source_cell("format.copy", source.reference()))
                 })?
                 .style
                 .clone()
@@ -1205,7 +1193,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`format.clear` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.clear", "range")))?;
             for row in range.start_row..=range.end_row {
                 for column in range.start_column..=range.end_column {
                     if let Some(cell) = sheet.cell(row, column).cloned() {
@@ -1222,7 +1210,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`format.number` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.number", "range")))?;
             let code = number_format_code(operation)?;
             let style = model::CellStyle { number_format: Some(code), ..model::CellStyle::default() };
             for row in range.start_row..=range.end_row {
@@ -1251,27 +1239,23 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("start")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_reference)
-                .ok_or_else(|| ServiceError::argument("`merge.set` needs an A1 `start` such as `A1`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("merge.set", "start")))?;
             let end = operation
                 .get("end")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_reference)
-                .ok_or_else(|| ServiceError::argument("`merge.set` needs an A1 `end` such as `B2`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("merge.set", "end")))?;
             let merge = operation
                 .get("merge")
                 .and_then(Value::as_bool)
-                .ok_or_else(|| ServiceError::argument("`merge.set` needs a boolean `merge`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("merge.set", "merge", "a boolean")))?;
             let range = CellRange::between(start.0, start.1, end.0, end.1);
             if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-                return Err(ServiceError::argument(format!("merged range `{}` leaves the sheet grid", range.reference())));
+                return Err(ServiceError::argument(ArgumentReason::leaves_grid("merged range", range.reference())));
             }
             if merge {
                 if let Some(other) = sheet.merged.iter().find(|other| **other != range && other.overlaps(&range)) {
-                    return Err(ServiceError::argument(format!(
-                        "merged range `{}` overlaps `{}`",
-                        range.reference(),
-                        other.reference()
-                    )));
+                    return Err(ServiceError::argument(ArgumentReason::merged_overlap(range.reference(), other.reference())));
                 }
                 if !sheet.merged.contains(&range) {
                     sheet.merged.push(range);
@@ -1292,7 +1276,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                         .as_u64()
                         .and_then(|value| u32::try_from(value).ok())
                         .map(Some)
-                        .ok_or_else(|| ServiceError::argument(format!("`{name}` must be a non-negative integer"))),
+                        .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("sheet.freeze", name, "a non-negative integer"))),
                 }
             };
             let rows = count_of("rows")?;
@@ -1306,37 +1290,32 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 let (rows, columns) = match boundary {
                     Some(cell) => {
                         if rows.is_some() || columns.is_some() {
-                            return Err(ServiceError::argument(
-                                "`sheet.freeze` takes either a `cell` boundary or explicit `rows` and `columns`",
-                            ));
+                            return Err(ServiceError::argument(ArgumentReason::exclusive_fields("sheet.freeze", "cell", "rows and columns")));
                         }
                         let (row, column) = reference::parse_reference(cell)
-                            .ok_or_else(|| ServiceError::argument(format!("`{cell}` is not an A1 cell reference")))?;
+                            .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(cell, "an A1 cell reference")))?;
                         (row - 1, column - 1)
                     }
                     None => {
                         let rows = rows.ok_or_else(|| {
-                            ServiceError::argument("`sheet.freeze` needs `rows` and `columns` or a `cell` boundary")
+                            ServiceError::argument(ArgumentReason::missing("sheet.freeze", "rows and columns or a cell boundary"))
                         })?;
                         let columns = columns.ok_or_else(|| {
-                            ServiceError::argument("`sheet.freeze` needs `rows` and `columns` or a `cell` boundary")
+                            ServiceError::argument(ArgumentReason::missing("sheet.freeze", "rows and columns or a cell boundary"))
                         })?;
                         (rows, columns)
                     }
                 };
                 let sheet = &project.sheets[index];
                 if rows > 1_048_576 || columns > 16_384 {
-                    return Err(ServiceError::argument("the frozen pane leaves the sheet grid"));
+                    return Err(ServiceError::argument(ArgumentReason::leaves_grid("frozen pane", "")));
                 }
                 // A freeze band past the used rectangle would freeze empty space,
                 // so the boundary stays inside the rows and columns the sheet uses.
                 let used_rows = sheet.last_row();
                 let used_columns = sheet.last_column();
                 if (used_rows > 0 && rows > used_rows) || (used_columns > 0 && columns > used_columns) {
-                    return Err(ServiceError::argument(format!(
-                        "freezing {rows} rows and {columns} columns goes past the used range, which ends at row \
-                         {used_rows} and column {used_columns}"
-                    )));
+                    return Err(ServiceError::argument(ArgumentReason::out_of_range("sheet.freeze", "rows and columns", format!("inside the used range, which ends at row {used_rows} and column {used_columns}"))));
                 }
                 project.sheets[index].freeze =
                     if rows == 0 && columns == 0 { None } else { Some(model::Freeze { columns, rows }) };
@@ -1345,9 +1324,9 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
         }
         "column.setWidth" => {
             let column = layout_column(operation)?;
-            let width = required_number(operation, "width", "`column.setWidth` needs a numeric `width`")?;
+            let width = required_number(operation, "column.setWidth", "width")?;
             if !(0.1..=255.0).contains(&width) {
-                return Err(ServiceError::argument(format!("column width {width} must be between 0.1 and 255")));
+                return Err(ServiceError::argument(ArgumentReason::out_of_range("column.setWidth", "width", "between 0.1 and 255")));
             }
             let hidden = layout_hidden(operation)?;
             let key = operation.get("sheet").and_then(Value::as_str).unwrap_or("");
@@ -1360,11 +1339,11 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("row")
                 .and_then(Value::as_u64)
                 .filter(|row| (1..=1_048_576).contains(row))
-                .ok_or_else(|| ServiceError::argument("`row.setHeight` needs a `row` between 1 and 1048576"))?
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("row.setHeight", "row", "between 1 and 1048576")))?
                 as u32;
-            let height = required_number(operation, "height", "`row.setHeight` needs a numeric `height`")?;
+            let height = required_number(operation, "row.setHeight", "height")?;
             if !(0.0..=409.0).contains(&height) {
-                return Err(ServiceError::argument(format!("row height {height} must be between 0 and 409")));
+                return Err(ServiceError::argument(ArgumentReason::out_of_range("row.setHeight", "height", "between 0 and 409")));
             }
             let hidden = layout_hidden(operation)?;
             let key = operation.get("sheet").and_then(Value::as_str).unwrap_or("");
@@ -1379,14 +1358,14 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let requested = requested
                 .map(|range| {
                     reference::parse_range(range)
-                        .ok_or_else(|| ServiceError::argument(format!("`{range}` is not an A1 range such as `A1:C4`")))
+                        .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(range, "an A1 range such as `A1:C4`")))
                 })
                 .transpose()?;
             let find = operation
                 .get("find")
                 .and_then(Value::as_str)
                 .filter(|find| !find.is_empty())
-                .ok_or_else(|| ServiceError::argument("`cell.replaceText` needs a non-empty `find`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("cell.replaceText", "find")))?;
             let replacement = operation.get("replace").and_then(Value::as_str).unwrap_or("");
             let match_case = operation.get("matchCase").and_then(Value::as_bool).unwrap_or(false);
             let limit = match operation.get("limit") {
@@ -1396,14 +1375,14 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                         .as_u64()
                         .and_then(|limit| usize::try_from(limit).ok())
                         .filter(|limit| *limit >= 1)
-                        .ok_or_else(|| ServiceError::argument("`cell.replaceText` `limit` must be a positive integer"))?,
+                        .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("cell.replaceText", "limit", "a positive integer")))?,
                 ),
             };
             let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
             let range = match requested {
                 Some(range) => range,
                 None => sheet.actual_range().ok_or_else(|| {
-                    ServiceError::argument("`cell.replaceText` needs an A1 range when the sheet has no content")
+                    ServiceError::argument(ArgumentReason::missing("cell.replaceText", "range"))
                 })?,
             };
             let mut budget = limit.unwrap_or(usize::MAX);
@@ -1448,20 +1427,23 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.setTextCase` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.setTextCase", "range")))?;
             let requested = operation
                 .get("case")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|mode| !mode.is_empty())
-                .ok_or_else(|| ServiceError::argument("`range.setTextCase` needs `case`: `upper`, `lower` or `title`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.setTextCase", "case")))?;
             let mode = match requested.to_ascii_lowercase().as_str() {
                 "upper" => TextCase::Upper,
                 "lower" => TextCase::Lower,
                 "title" => TextCase::Title,
                 other => {
-                    return Err(ServiceError::argument(format!(
-                        "`{other}` is not a text case; expected `upper`, `lower` or `title`"
+                    return Err(ServiceError::argument(ArgumentReason::unknown_value(
+                        "range.setTextCase",
+                        "case",
+                        other,
+                        "`upper`, `lower` or `title`",
                     )));
                 }
             };
@@ -1503,11 +1485,11 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.trimText` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.trimText", "range")))?;
             let collapse = match operation.get("collapse") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(flag)) => *flag,
-                Some(_) => return Err(ServiceError::argument("`collapse` must be a boolean")),
+                Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("range.trimText", "collapse", "a boolean"))),
             };
             let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
             let mut changed = 0usize;
@@ -1548,14 +1530,14 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                 .get("range")
                 .and_then(Value::as_str)
                 .and_then(reference::parse_range)
-                .ok_or_else(|| ServiceError::argument("`range.round` needs an A1 range such as `A1:C4`"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.round", "range")))?;
             let places = match operation.get("places") {
                 None | Some(Value::Null) => 0,
                 Some(value) => value
                     .as_u64()
                     .and_then(|value| u32::try_from(value).ok())
                     .filter(|value| *value <= 15)
-                    .ok_or_else(|| ServiceError::argument("`places` must be a whole number between 0 and 15"))?,
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("range.round", "places", "a whole number between 0 and 15")))?,
             };
             let mode = match operation.get("mode") {
                 None | Some(Value::Null) => "half-up",
@@ -1564,12 +1546,15 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
                     "up" => "up",
                     "down" => "down",
                     other => {
-                        return Err(ServiceError::argument(format!(
-                            "`{other}` is not a rounding mode; expected `half-up`, `up` or `down`"
+                        return Err(ServiceError::argument(ArgumentReason::unknown_value(
+                            "range.round",
+                            "mode",
+                            other,
+                            "`half-up`, `up` or `down`",
                         )));
                     }
                 },
-                Some(_) => return Err(ServiceError::argument("`mode` must be `half-up`, `up` or `down`")),
+                Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("range.round", "mode", "`half-up`, `up` or `down`"))),
             };
             let factor = 10f64.powi(places as i32);
             let rounded = |number: f64| match mode {
@@ -1617,7 +1602,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             copy.name = match requested {
                 Some(name) => {
                     if project.sheets.iter().any(|sheet| sheet.name.eq_ignore_ascii_case(name)) {
-                        return Err(ServiceError::argument(format!("sheet `{name}` already exists")));
+                        return Err(ServiceError::argument(ArgumentReason::already_exists("sheet", name)));
                     }
                     name.to_owned()
                 }
@@ -1634,7 +1619,7 @@ fn apply_operation(project: &mut Project, operation: &Value, affected: &mut Vec<
             let target = operation
                 .get("index")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| ServiceError::argument("`sheet.move` needs a zero-based `index`"))?
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("sheet.move", "index")))?
                 as usize;
             let sheet = project.sheets.remove(index);
             let target = target.min(project.sheets.len());
@@ -1684,7 +1669,7 @@ fn sort_keys(operation: &Value, range: &CellRange) -> Result<Vec<(u32, bool)>, S
     let entries = match operation.get("keys") {
         None | Some(Value::Null) => None,
         Some(Value::Array(entries)) => Some(entries),
-        Some(_) => return Err(ServiceError::argument("`keys` must be an array of sort keys")),
+        Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("range.sort", "keys", "an array of sort keys"))),
     };
     let Some(entries) = entries
     else {
@@ -1693,10 +1678,10 @@ fn sort_keys(operation: &Value, range: &CellRange) -> Result<Vec<(u32, bool)>, S
         return Ok(vec![(column, ascending)]);
     };
     if operation.get("column").is_some() {
-        return Err(ServiceError::argument("`range.sort` takes either `column` or `keys`, not both"));
+        return Err(ServiceError::argument(ArgumentReason::exclusive_fields("range.sort", "column", "keys")));
     }
     if entries.is_empty() {
-        return Err(ServiceError::argument("`range.sort` needs at least one entry in `keys`"));
+        return Err(ServiceError::argument(ArgumentReason::missing("range.sort", "keys")));
     }
     entries
         .iter()
@@ -1737,24 +1722,20 @@ fn sort_column(operation: &Value, range: &CellRange) -> Result<u32, ServiceError
             let offset = number
                 .as_u64()
                 .filter(|offset| *offset >= 1)
-                .ok_or_else(|| ServiceError::argument("the `column` offset must be a positive integer"))?;
-            let offset = u32::try_from(offset).map_err(|_| ServiceError::argument("the `column` offset is too large"))?;
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("range.sort", "column", "a positive integer")))?;
+            let offset = u32::try_from(offset).map_err(|_| ServiceError::argument(ArgumentReason::out_of_range("range.sort", "column", "a positive offset that fits the sheet grid")))?;
             range
                 .start_column
                 .checked_add(offset - 1)
-                .ok_or_else(|| ServiceError::argument("the `column` offset leaves the sheet grid"))?
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("range.sort", "column", "inside the sheet grid")))?
         }
         Some(Value::String(text)) => reference::column_number(text.trim())
-            .ok_or_else(|| ServiceError::argument(format!("`{text}` is not a column letter such as `B`")))?,
-        Some(_) => return Err(ServiceError::argument("`range.sort` needs a numeric or letter `column`")),
-        None => return Err(ServiceError::argument("`range.sort` needs a `column`")),
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(text, "a column letter such as `B`")))?,
+        Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("range.sort", "column", "a numeric offset or a column letter"))),
+        None => return Err(ServiceError::argument(ArgumentReason::missing("range.sort", "column"))),
     };
     if !range.contains(range.start_row, column) {
-        return Err(ServiceError::argument(format!(
-            "sort column `{}` is outside the range `{}`",
-            reference::column_name(column),
-            range.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::outside_range("sort column", reference::column_name(column), range.reference())));
     }
     Ok(column)
 }
@@ -1774,7 +1755,7 @@ fn optional_finite(operation: &Value, key: &str) -> Result<Option<f64>, ServiceE
             .as_f64()
             .filter(|value| value.is_finite())
             .map(Some)
-            .ok_or_else(|| ServiceError::argument(format!("`{key}` must be a finite number"))),
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("range.fillSeries", key, "a finite number"))),
     }
 }
 
@@ -1799,19 +1780,16 @@ fn remove_duplicate_rows(project: &mut Project, operation: &Value) -> Result<usi
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.removeDuplicates` needs an A1 range such as `A1:C4`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.removeDuplicates", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("duplicate range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("duplicate range", range.reference())));
     }
     let has_header = operation.get("hasHeader").and_then(Value::as_bool).unwrap_or(false);
     let keys = duplicate_key_columns(operation, &range)?;
     eval::recalculate(project);
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-        return Err(ServiceError::argument(format!(
-            "`range.removeDuplicates` cannot move rows through merged range `{}`",
-            merged.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.removeDuplicates", "move rows through", merged.reference())));
     }
     let first_row = range.start_row + u32::from(has_header);
     if first_row > range.end_row {
@@ -1871,17 +1849,14 @@ fn remove_empty_rows(project: &mut Project, operation: &Value) -> Result<usize, 
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.removeEmptyRows` needs an A1 range such as `A1:C4`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.removeEmptyRows", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("empty-row range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("empty-row range", range.reference())));
     }
     eval::recalculate(project);
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-        return Err(ServiceError::argument(format!(
-            "`range.removeEmptyRows` cannot move rows through merged range `{}`",
-            merged.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.removeEmptyRows", "move rows through", merged.reference())));
     }
     let mut kept: Vec<Vec<Option<model::Cell>>> = Vec::new();
     let mut removed = 0usize;
@@ -1925,17 +1900,14 @@ fn remove_empty_columns(project: &mut Project, operation: &Value) -> Result<usiz
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.removeEmptyColumns` needs an A1 range such as `A1:D4`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.removeEmptyColumns", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("empty-column range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("empty-column range", range.reference())));
     }
     eval::recalculate(project);
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-        return Err(ServiceError::argument(format!(
-            "`range.removeEmptyColumns` cannot move columns through merged range `{}`",
-            merged.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.removeEmptyColumns", "move columns through", merged.reference())));
     }
     let mut kept: Vec<Vec<Option<model::Cell>>> = Vec::new();
     let mut removed = 0usize;
@@ -1977,9 +1949,9 @@ fn duplicate_key_columns(operation: &Value, range: &CellRange) -> Result<Vec<u32
         return Ok((range.start_column..=range.end_column).collect());
     };
     let requested =
-        requested.as_array().ok_or_else(|| ServiceError::argument("`keys` must be an array of column offsets or letters"))?;
+        requested.as_array().ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("range.removeDuplicates", "keys", "an array of column offsets or letters")))?;
     if requested.is_empty() {
-        return Err(ServiceError::argument("`keys` must list at least one column"));
+        return Err(ServiceError::argument(ArgumentReason::missing("range.removeDuplicates", "keys")));
     }
     let mut columns = Vec::with_capacity(requested.len());
     for item in requested {
@@ -1988,24 +1960,20 @@ fn duplicate_key_columns(operation: &Value, range: &CellRange) -> Result<Vec<u32
                 let offset = number
                     .as_u64()
                     .filter(|offset| *offset >= 1)
-                    .ok_or_else(|| ServiceError::argument("a numeric `keys` offset must be a positive integer"))?;
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("range.removeDuplicates", "keys", "a positive integer")))?;
                 let offset =
-                    u32::try_from(offset).map_err(|_| ServiceError::argument("a numeric `keys` offset is too large"))?;
+                    u32::try_from(offset).map_err(|_| ServiceError::argument(ArgumentReason::out_of_range("range.removeDuplicates", "keys", "a positive offset that fits the sheet grid")))?;
                 range
                     .start_column
                     .checked_add(offset - 1)
-                    .ok_or_else(|| ServiceError::argument("a `keys` offset leaves the sheet grid"))?
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("range.removeDuplicates", "keys", "inside the sheet grid")))?
             }
             Value::String(text) => reference::column_number(text.trim())
-                .ok_or_else(|| ServiceError::argument(format!("`{text}` is not a column letter such as `B`")))?,
-            _ => return Err(ServiceError::argument("`keys` must hold column offsets or letters")),
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(text, "a column letter such as `B`")))?,
+            _ => return Err(ServiceError::argument(ArgumentReason::wrong_type("range.removeDuplicates", "keys", "column offsets or letters"))),
         };
         if column < range.start_column || column > range.end_column {
-            return Err(ServiceError::argument(format!(
-                "key column `{}` is outside the range `{}`",
-                reference::column_name(column),
-                range.reference()
-            )));
+            return Err(ServiceError::argument(ArgumentReason::outside_range("key column", reference::column_name(column), range.reference())));
         }
         if !columns.contains(&column) {
             columns.push(column);
@@ -2020,36 +1988,33 @@ fn fill_series(project: &mut Project, operation: &Value) -> Result<CellRange, Se
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.fillSeries` needs an A1 range such as `A1:A5`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.fillSeries", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 {
-        return Err(ServiceError::argument(format!("series range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("series range", range.reference())));
     }
     let kind = match operation.get("kind") {
         None | Some(Value::Null) => "linear".to_owned(),
         Some(Value::String(text)) => text.trim().to_ascii_lowercase(),
         Some(_) => {
-            return Err(ServiceError::argument("`range.fillSeries` `kind` must be `linear`, `date` or `growth`"));
+            return Err(ServiceError::argument(ArgumentReason::wrong_type("range.fillSeries", "kind", "`linear`, `date` or `growth`")));
         }
     };
     if kind != "linear" && kind != "date" && kind != "growth" {
-        return Err(ServiceError::argument(format!("`{kind}` is not a series kind; expected `linear`, `date` or `growth`")));
+        return Err(ServiceError::argument(ArgumentReason::unknown_value("range.fillSeries", "kind", kind, "`linear`, `date` or `growth`")));
     }
     let vertical = match (range.rows() > 1, range.columns() > 1) {
         (true, false) => true,
         (false, true) => false,
         (false, false) => {
-            return Err(ServiceError::argument("`range.fillSeries` needs a range that spans at least two cells"));
+            return Err(ServiceError::argument(ArgumentReason::range_shape("range.fillSeries", "a range that spans at least two cells")));
         }
-        (true, true) => return Err(ServiceError::argument("`range.fillSeries` needs a single row or a single column")),
+        (true, true) => return Err(ServiceError::argument(ArgumentReason::range_shape("range.fillSeries", "a single row or a single column"))),
     };
     // Seed values come from evaluated cells, matching how sorting reads keys.
     eval::recalculate(project);
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-        return Err(ServiceError::argument(format!(
-            "`range.fillSeries` cannot write through merged range `{}`",
-            merged.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.fillSeries", "write through", merged.reference())));
     }
     let coordinates = if vertical {
         (range.start_row..=range.end_row).map(|row| (row, range.start_column)).collect::<Vec<_>>()
@@ -2066,7 +2031,7 @@ fn fill_series(project: &mut Project, operation: &Value) -> Result<CellRange, Se
         None => match seeds.first() {
             Some(CellValue::Number { number }) => (*number, true),
             _ => {
-                return Err(ServiceError::argument("`range.fillSeries` needs a numeric first cell or an explicit `start`"));
+                return Err(ServiceError::argument(ArgumentReason::missing("range.fillSeries", "first cell or start")));
             }
         },
     };
@@ -2084,25 +2049,25 @@ fn fill_series(project: &mut Project, operation: &Value) -> Result<CellRange, Se
                 Some(CellValue::Number { number }) if start != 0.0 => number / start,
                 _ if start != 0.0 => 2.0,
                 _ => {
-                    return Err(ServiceError::argument("a growth series starting at zero needs an explicit `ratio`"));
+                    return Err(ServiceError::argument(ArgumentReason::missing("range.fillSeries", "ratio")));
                 }
             },
         };
         if !ratio.is_finite() || ratio == 0.0 {
-            return Err(ServiceError::argument("a growth series `ratio` must be a finite, non-zero number"));
+            return Err(ServiceError::argument(ArgumentReason::out_of_range("range.fillSeries", "ratio", "a finite, non-zero number")));
         }
         ratio
     }
     else {
         if operation.get("ratio").is_some() {
-            return Err(ServiceError::argument("`ratio` only applies to a `growth` series"));
+            return Err(ServiceError::argument(ArgumentReason::field_not_applicable("ratio", "a `growth` series")));
         }
         1.0
     };
     let values = if kind == "growth" {
         let values = (0..coordinates.len()).map(|offset| start * ratio.powi(offset as i32)).collect::<Vec<_>>();
         if values.iter().any(|value| !value.is_finite()) {
-            return Err(ServiceError::argument("the growth series overflows the sheet's numeric range"));
+            return Err(ServiceError::argument(ArgumentReason::out_of_range("range.fillSeries", "growth series", "inside the sheet's numeric range")));
         }
         values
     }
@@ -2142,34 +2107,30 @@ fn transpose(project: &mut Project, operation: &Value) -> Result<CellRange, Serv
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.transpose` needs an A1 range such as `A1:C2`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.transpose", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 {
-        return Err(ServiceError::argument(format!("transpose range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("transpose range", range.reference())));
     }
     let (target_row, target_column) = operation
         .get("target")
         .and_then(Value::as_str)
         .and_then(reference::parse_reference)
-        .ok_or_else(|| ServiceError::argument("`range.transpose` needs an A1 `target` anchor such as `E1`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.transpose", "target")))?;
     let end_row = target_row
         .checked_add(range.columns() - 1)
         .filter(|row| *row <= 1_048_576)
-        .ok_or_else(|| ServiceError::argument("the transposed range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("transposed range", "")))?;
     let end_column = target_column
         .checked_add(range.rows() - 1)
         .filter(|column| *column <= 16_384)
-        .ok_or_else(|| ServiceError::argument("the transposed range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("transposed range", "")))?;
     let destination = CellRange { start_row: target_row, end_row, start_column: target_column, end_column };
     if destination != range && destination.overlaps(&range) {
-        return Err(ServiceError::argument(format!(
-            "`range.transpose` cannot write `{}` over its source `{}`",
-            destination.reference(),
-            range.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::target_overlaps_source("range.transpose", destination.reference(), range.reference())));
     }
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range) || merged.overlaps(&destination)) {
-        return Err(ServiceError::argument(format!("`range.transpose` cannot move merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.transpose", "move", merged.reference())));
     }
     let matrix = (range.start_row..=range.end_row)
         .map(|row| (range.start_column..=range.end_column).map(|column| sheet.cell(row, column).cloned()).collect::<Vec<_>>())
@@ -2206,23 +2167,23 @@ fn copy_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.copy` needs an A1 range such as `A1:C2`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.copy", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 {
-        return Err(ServiceError::argument(format!("copy range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("copy range", range.reference())));
     }
     let (target_row, target_column) = operation
         .get("target")
         .and_then(Value::as_str)
         .and_then(reference::parse_reference)
-        .ok_or_else(|| ServiceError::argument("`range.copy` needs an A1 `target` anchor such as `E1`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.copy", "target")))?;
     let end_row = target_row
         .checked_add(range.rows() - 1)
         .filter(|row| *row <= 1_048_576)
-        .ok_or_else(|| ServiceError::argument("the copied range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("copied range", "")))?;
     let end_column = target_column
         .checked_add(range.columns() - 1)
         .filter(|column| *column <= 16_384)
-        .ok_or_else(|| ServiceError::argument("the copied range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("copied range", "")))?;
     let destination = CellRange { start_row: target_row, end_row, start_column: target_column, end_column };
     let target_key =
         operation.get("targetSheet").and_then(Value::as_str).map(str::trim).filter(|sheet| !sheet.is_empty()).unwrap_or(key);
@@ -2237,11 +2198,11 @@ fn copy_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         source.merged.iter().find(|merged| merged.overlaps(&range))
     };
     if let Some(merged) = blocked {
-        return Err(ServiceError::argument(format!("`range.copy` cannot copy merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.copy", "copy", merged.reference())));
     }
     if !same_sheet && let Some(merged) = project.sheets[target_index].merged.iter().find(|merged| merged.overlaps(&destination))
     {
-        return Err(ServiceError::argument(format!("`range.copy` cannot write over merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.copy", "write over", merged.reference())));
     }
     let matrix = (range.start_row..=range.end_row)
         .map(|row| (range.start_column..=range.end_column).map(|column| source.cell(row, column).cloned()).collect::<Vec<_>>())
@@ -2282,23 +2243,23 @@ fn move_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.move` needs an A1 range such as `A1:C2`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.move", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("move range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("move range", range.reference())));
     }
     let (target_row, target_column) = operation
         .get("target")
         .and_then(Value::as_str)
         .and_then(reference::parse_reference)
-        .ok_or_else(|| ServiceError::argument("`range.move` needs an A1 `target` anchor such as `E1`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.move", "target")))?;
     let end_row = target_row
         .checked_add(range.rows() - 1)
         .filter(|row| *row <= 1_048_576)
-        .ok_or_else(|| ServiceError::argument("the moved range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("moved range", "")))?;
     let end_column = target_column
         .checked_add(range.columns() - 1)
         .filter(|column| *column <= 16_384)
-        .ok_or_else(|| ServiceError::argument("the moved range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("moved range", "")))?;
     let destination = CellRange { start_row: target_row, end_row, start_column: target_column, end_column };
     let target_key =
         operation.get("targetSheet").and_then(Value::as_str).map(str::trim).filter(|sheet| !sheet.is_empty()).unwrap_or(key);
@@ -2313,11 +2274,11 @@ fn move_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         source.merged.iter().find(|merged| merged.overlaps(&range))
     };
     if let Some(merged) = blocked {
-        return Err(ServiceError::argument(format!("`range.move` cannot move merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.move", "move", merged.reference())));
     }
     if !same_sheet && let Some(merged) = project.sheets[target_index].merged.iter().find(|merged| merged.overlaps(&destination))
     {
-        return Err(ServiceError::argument(format!("`range.move` cannot write over merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.move", "write over", merged.reference())));
     }
     if same_sheet && destination == range {
         return Ok(destination);
@@ -2361,23 +2322,23 @@ fn swap_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.swap` needs an A1 range such as `A1:B2`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.swap", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("swap range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("swap range", range.reference())));
     }
     let (target_row, target_column) = operation
         .get("target")
         .and_then(Value::as_str)
         .and_then(reference::parse_reference)
-        .ok_or_else(|| ServiceError::argument("`range.swap` needs an A1 `target` anchor such as `E1`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.swap", "target")))?;
     let end_row = target_row
         .checked_add(range.rows() - 1)
         .filter(|row| *row <= 1_048_576)
-        .ok_or_else(|| ServiceError::argument("the swapped range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("swapped range", "")))?;
     let end_column = target_column
         .checked_add(range.columns() - 1)
         .filter(|column| *column <= 16_384)
-        .ok_or_else(|| ServiceError::argument("the swapped range leaves the sheet grid"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::leaves_grid("swapped range", "")))?;
     let destination = CellRange { start_row: target_row, end_row, start_column: target_column, end_column };
     let target_key =
         operation.get("targetSheet").and_then(Value::as_str).map(str::trim).filter(|sheet| !sheet.is_empty()).unwrap_or(key);
@@ -2392,12 +2353,12 @@ fn swap_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         source.merged.iter().find(|merged| merged.overlaps(&range))
     };
     if let Some(merged) = blocked {
-        return Err(ServiceError::argument(format!("`range.swap` cannot swap merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.swap", "swap", merged.reference())));
     }
     if !same_sheet {
         let target = &project.sheets[target_index];
         if let Some(merged) = target.merged.iter().find(|merged| merged.overlaps(&destination)) {
-            return Err(ServiceError::argument(format!("`range.swap` cannot swap merged range `{}`", merged.reference())));
+            return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.swap", "swap", merged.reference())));
         }
     }
     if same_sheet && destination == range {
@@ -2456,28 +2417,31 @@ fn flip_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.flip` needs an A1 range such as `A1:C3`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.flip", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("flip range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("flip range", range.reference())));
     }
     let requested = operation
         .get("axis")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|axis| !axis.is_empty())
-        .ok_or_else(|| ServiceError::argument("`range.flip` needs `axis` set to `horizontal` or `vertical`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.flip", "axis")))?;
     let horizontal = match requested.to_ascii_lowercase().as_str() {
         "horizontal" => true,
         "vertical" => false,
         _ => {
-            return Err(ServiceError::argument(format!(
-                "`{requested}` is not a flip axis; expected `horizontal` or `vertical`"
+            return Err(ServiceError::argument(ArgumentReason::unknown_value(
+                "range.flip",
+                "axis",
+                requested,
+                "`horizontal` or `vertical`",
             )));
         }
     };
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-        return Err(ServiceError::argument(format!("`range.flip` cannot flip merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.flip", "flip", merged.reference())));
     }
     if (horizontal && range.columns() == 1) || (!horizontal && range.rows() == 1) {
         return Ok(range);
@@ -2524,29 +2488,32 @@ fn fill_range(project: &mut Project, operation: &Value) -> Result<CellRange, Ser
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument("`range.fill` needs an A1 range such as `A1:C4`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.fill", "range")))?;
     if !range.is_valid() || range.end_row > 1_048_576 || range.end_column > 16_384 {
-        return Err(ServiceError::argument(format!("fill range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("fill range", range.reference())));
     }
     let requested = operation
         .get("direction")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|direction| !direction.is_empty())
-        .ok_or_else(|| ServiceError::argument("`range.fill` needs `direction` set to `down`, `up`, `left` or `right`"))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("range.fill", "direction")))?;
     let direction = requested.to_ascii_lowercase();
     let vertical = match direction.as_str() {
         "down" | "up" => true,
         "left" | "right" => false,
         _ => {
-            return Err(ServiceError::argument(format!(
-                "`{requested}` is not a fill direction; expected `down`, `up`, `left` or `right`"
+            return Err(ServiceError::argument(ArgumentReason::unknown_value(
+                "range.fill",
+                "direction",
+                requested,
+                "`down`, `up`, `left` or `right`",
             )));
         }
     };
     let sheet = project.sheet_mut(key).ok_or_else(|| missing_sheet(key))?;
     if let Some(merged) = sheet.merged.iter().find(|merged| merged.overlaps(&range)) {
-        return Err(ServiceError::argument(format!("`range.fill` cannot fill merged range `{}`", merged.reference())));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.fill", "fill", merged.reference())));
     }
     let from_start = matches!(direction.as_str(), "down" | "right");
     if vertical {
@@ -2592,8 +2559,12 @@ fn fill_cell(sheet: &mut Sheet, source_row: u32, source_column: u32, row: u32, c
 }
 
 /// Reads a finite numeric field of an operation.
-fn required_number(operation: &Value, key: &str, message: &str) -> Result<f64, ServiceError> {
-    operation.get(key).and_then(Value::as_f64).filter(|value| value.is_finite()).ok_or_else(|| ServiceError::argument(message))
+fn required_number(operation: &Value, operation_name: &str, key: &str) -> Result<f64, ServiceError> {
+    operation
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type(operation_name, key, "a finite number")))
 }
 
 /// Reads the optional `hidden` flag of a layout operation.
@@ -2601,7 +2572,7 @@ fn layout_hidden(operation: &Value) -> Result<Option<bool>, ServiceError> {
     match operation.get("hidden") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(ServiceError::argument("`hidden` must be a boolean")),
+        Some(_) => Err(ServiceError::argument(ArgumentReason::wrong_type("layout", "hidden", "a boolean"))),
     }
 }
 
@@ -2613,14 +2584,14 @@ fn layout_column(operation: &Value) -> Result<u32, ServiceError> {
         Some(Value::Number(number)) => number
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| ServiceError::argument("`column.setWidth` needs a positive `column`"))?,
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("column.setWidth", "column", "a positive integer")))?,
         Some(Value::String(text)) => reference::column_number(text.trim())
-            .ok_or_else(|| ServiceError::argument(format!("`{text}` is not a column letter such as `B`")))?,
-        Some(_) => return Err(ServiceError::argument("`column.setWidth` needs a numeric or letter `column`")),
-        None => return Err(ServiceError::argument("`column.setWidth` needs a `column`")),
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(text, "a column letter such as `B`")))?,
+        Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("column.setWidth", "column", "a numeric offset or a column letter"))),
+        None => return Err(ServiceError::argument(ArgumentReason::missing("column.setWidth", "column"))),
     };
     if column == 0 || column > 16_384 {
-        return Err(ServiceError::argument("the column leaves the sheet grid"));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("column", "")));
     }
     Ok(column)
 }
@@ -2810,18 +2781,16 @@ fn range_cell_input(value: &Value) -> Result<(CellValue, Option<String>), Servic
                 Some(raw) => value_from_json(raw)?,
             };
             if formula.is_none() && value.is_empty() {
-                return Err(ServiceError::argument("a `range.set` cell needs a `formula` or a `value`"));
+                return Err(ServiceError::argument(ArgumentReason::missing("range.set cell", "formula or value")));
             }
             Ok((value, formula))
         }
-        _ => Err(ServiceError::argument(
-            "a `range.set` cell must be null, a number, a boolean, a string or an object with `formula` and `value`",
-        )),
+        _ => Err(ServiceError::argument(ArgumentReason::wrong_type("range.set cell", "cell", "null, a number, a boolean, a string or an object with `formula` and `value`"))),
     }
 }
 
 fn style_from_json(value: &Value) -> Result<model::CellStyle, ServiceError> {
-    let object = value.as_object().ok_or_else(|| ServiceError::argument("`format.set` needs a `style` object"))?;
+    let object = value.as_object().ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.set", "style")))?;
     let style = model::CellStyle {
         bold: optional_bool(object, "bold")?,
         italic: optional_bool(object, "italic")?,
@@ -2838,7 +2807,7 @@ fn style_from_json(value: &Value) -> Result<model::CellStyle, ServiceError> {
                 value
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
-                    .ok_or_else(|| ServiceError::argument("`numberFormatId` must be a non-negative integer"))?,
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("format.set", "numberFormatId", "a non-negative integer")))?,
             ),
         },
         align: optional_string(object, "align")?,
@@ -2847,7 +2816,7 @@ fn style_from_json(value: &Value) -> Result<model::CellStyle, ServiceError> {
         borders: borders_from_json(object.get("borders"))?,
     };
     if style.is_empty() {
-        return Err(ServiceError::argument("`format.set` needs at least one style property"));
+        return Err(ServiceError::argument(ArgumentReason::missing("format.set", "at least one style property")));
     }
     Ok(style)
 }
@@ -2858,14 +2827,14 @@ fn borders_from_json(value: Option<&Value>) -> Result<Option<model::CellStyleBor
     else {
         return Ok(None);
     };
-    let object = value.as_object().ok_or_else(|| ServiceError::argument("`borders` must be an object of edges"))?;
+    let object = value.as_object().ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("format.set", "borders", "an object of edges")))?;
     let edge = |key: &str| -> Result<Option<model::BorderSpec>, ServiceError> {
         match object.get(key).filter(|edge| !edge.is_null()) {
             None => Ok(None),
             Some(edge) => {
-                let edge = edge.as_object().ok_or_else(|| ServiceError::argument("`borders` edges must be objects"))?;
+                let edge = edge.as_object().ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type("format.set", "border edge", "an object")))?;
                 let style = optional_string(edge, "style")?
-                    .ok_or_else(|| ServiceError::argument("a border edge needs a `style` such as `thin`"))?;
+                    .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("format.set", "border edge style")))?;
                 Ok(Some(model::BorderSpec { style, color: optional_string(edge, "color")? }))
             }
         }
@@ -2873,7 +2842,7 @@ fn borders_from_json(value: Option<&Value>) -> Result<Option<model::CellStyleBor
     let borders =
         model::CellStyleBorders { top: edge("top")?, right: edge("right")?, bottom: edge("bottom")?, left: edge("left")? };
     if borders.is_empty() {
-        return Err(ServiceError::argument("`borders` needs at least one edge"));
+        return Err(ServiceError::argument(ArgumentReason::missing("format.set", "at least one border edge")));
     }
     Ok(Some(borders))
 }
@@ -2886,7 +2855,7 @@ fn borders_from_json(value: Option<&Value>) -> Result<Option<model::CellStyleBor
 fn number_format_code(operation: &Value) -> Result<String, ServiceError> {
     let kind =
         operation.get("kind").and_then(Value::as_str).map(str::trim).filter(|kind| !kind.is_empty()).ok_or_else(|| {
-            ServiceError::argument("`format.number` needs `kind` set to `currency`, `percent`, `date` or `plain`")
+            ServiceError::argument(ArgumentReason::missing("format.number", "kind"))
         })?;
     let decimals = match operation.get("decimals") {
         None | Some(Value::Null) => None,
@@ -2895,7 +2864,7 @@ fn number_format_code(operation: &Value) -> Result<String, ServiceError> {
                 .as_u64()
                 .and_then(|decimals| u32::try_from(decimals).ok())
                 .filter(|decimals| *decimals <= 12)
-                .ok_or_else(|| ServiceError::argument("`decimals` must be an integer between 0 and 12"))?,
+                .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("format.number", "decimals", "an integer between 0 and 12")))?,
         ),
     };
     let fraction = |places: u32| if places > 0 { format!(".{}", "0".repeat(places as usize)) } else { String::new() };
@@ -2906,11 +2875,11 @@ fn number_format_code(operation: &Value) -> Result<String, ServiceError> {
                 Some(Value::String(symbol)) => {
                     let symbol = symbol.trim();
                     if symbol.is_empty() || symbol.chars().count() > 3 {
-                        return Err(ServiceError::argument("`symbol` must be a non-empty string of at most three characters"));
+                        return Err(ServiceError::argument(ArgumentReason::out_of_range("format.number", "symbol", "a non-empty string of at most three characters")));
                     }
                     symbol.to_owned()
                 }
-                Some(_) => return Err(ServiceError::argument("`symbol` must be a string")),
+                Some(_) => return Err(ServiceError::argument(ArgumentReason::wrong_type("format.number", "symbol", "a string"))),
             };
             Ok(format!("{symbol}#,##0{}", fraction(decimals.unwrap_or(2))))
         }
@@ -2920,9 +2889,7 @@ fn number_format_code(operation: &Value) -> Result<String, ServiceError> {
             Some(places) if places > 0 => format!("0.{}", "0".repeat(places as usize)),
             _ => "General".to_owned(),
         }),
-        _ => Err(ServiceError::argument(format!(
-            "`{kind}` is not a number format kind; expected `currency`, `percent`, `date` or `plain`"
-        ))),
+        _ => Err(ServiceError::argument(ArgumentReason::unknown_value("format.number", "kind", kind, "`currency`, `percent`, `date` or `plain`"))),
     }
 }
 
@@ -2930,7 +2897,7 @@ fn optional_bool(object: &Map<String, Value>, key: &str) -> Result<Option<bool>,
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(ServiceError::argument(format!("`{key}` must be a boolean"))),
+        Some(_) => Err(ServiceError::argument(ArgumentReason::wrong_type("format.set", key, "a boolean"))),
     }
 }
 
@@ -2941,8 +2908,8 @@ fn optional_f32(object: &Map<String, Value>, key: &str) -> Result<Option<f32>, S
             .as_f64()
             .filter(|value| *value > 0.0)
             .map(|value| Some(value as f32))
-            .ok_or_else(|| ServiceError::argument(format!("`{key}` must be a positive number"))),
-        Some(_) => Err(ServiceError::argument(format!("`{key}` must be a positive number"))),
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("format.set", key, "a positive number"))),
+        Some(_) => Err(ServiceError::argument(ArgumentReason::out_of_range("format.set", key, "a positive number"))),
     }
 }
 
@@ -2950,7 +2917,7 @@ fn optional_string(object: &Map<String, Value>, key: &str) -> Result<Option<Stri
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
-        Some(_) => Err(ServiceError::argument(format!("`{key}` must be a non-empty string"))),
+        Some(_) => Err(ServiceError::argument(ArgumentReason::wrong_type("format.set", key, "a non-empty string"))),
     }
 }
 
@@ -2992,7 +2959,7 @@ fn unique_sheet_name(project: &Project, base: &str) -> String {
 
 pub(crate) fn missing_sheet(key: &str) -> ServiceError {
     if key.is_empty() {
-        ServiceError::argument("an operation needs a `sheet` name or id")
+        ServiceError::argument(ArgumentReason::missing("an operation", "sheet"))
     }
     else {
         ServiceError::not_found(ObjectKind::Sheet, key)
@@ -3006,7 +2973,7 @@ fn required_name(operation: &Value) -> Result<String, ServiceError> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| ServiceError::argument("an operation needs a non-empty sheet `name`"))
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing("an operation", "sheet name")))
 }
 
 fn value_from_json(value: &Value) -> Result<CellValue, ServiceError> {
@@ -3014,14 +2981,14 @@ fn value_from_json(value: &Value) -> Result<CellValue, ServiceError> {
         && map.contains_key("kind")
     {
         return serde_json::from_value(value.clone())
-            .map_err(|error| ServiceError::argument(format!("invalid cell value: {error}")));
+            .map_err(|error| ServiceError::argument(ArgumentReason::invalid_payload("cell value", error.to_string())));
     }
     Ok(match value {
         Value::String(text) => CellValue::text(text),
         Value::Number(number) => CellValue::number(number.as_f64().unwrap_or(0.0)),
         Value::Bool(value) => CellValue::boolean(*value),
         Value::Null => CellValue::Empty,
-        _ => return Err(ServiceError::argument("a cell value must be a string, number, boolean, null or a tagged value")),
+        _ => return Err(ServiceError::argument(ArgumentReason::wrong_type("cell.set", "value", "a string, number, boolean, null or a tagged value"))),
     })
 }
 
@@ -3060,7 +3027,7 @@ fn write_file(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), ServiceE
         ..PublishOptions::default()
     };
     publish_bytes_with_options(publish_target(path), bytes, options)
-        .map_err(|error| ServiceError::io_write(path, error.to_string()))
+        .map_err(|error| ServiceError::io_write(path, IoWriteReason::publish_failed(error.to_string())))
 }
 
 /// Keeps a bare file name anchored to the working directory so the publisher

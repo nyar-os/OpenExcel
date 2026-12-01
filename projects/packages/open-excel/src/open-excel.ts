@@ -65,10 +65,10 @@ export class OpenExcel {
     async create(options: WorkbookCreateOptions = {}): Promise<Workbook> {
         this.assertActive();
         if (options.title !== undefined && (typeof options.title !== 'string' || options.title.length === 0)) {
-            throw new OpenExcelError('session/argument-invalid', '`title` must be a non-empty string');
+            throw OpenExcelError.argumentInvalid('`title` must be a non-empty string');
         }
         if (options.template !== undefined && (typeof options.template !== 'string' || options.template.length === 0)) {
-            throw new OpenExcelError('session/argument-invalid', '`template` must be a non-empty string');
+            throw OpenExcelError.argumentInvalid('`template` must be a non-empty string');
         }
         const created = service.create({
             title: options.title,
@@ -85,18 +85,16 @@ export class OpenExcel {
         assertWorkbookInput(input);
         if (!('path' in input)) {
             const key = 'bytes' in input ? 'bytes' : 'input';
-            throw new OpenExcelError(
-                'capability/not-implemented',
+            throw OpenExcelError.notImplemented(
+                `open.${key}`,
                 `opening \`${key}\` needs the package importer; write the project to a path and pass \`path\``,
-                { details: { feature: `open.${key}` } },
             );
         }
         const intent: WorkbookIntent = input.intent ?? 'edit';
         if (intent !== 'edit') {
-            throw new OpenExcelError(
-                'capability/not-implemented',
+            throw OpenExcelError.notImplemented(
+                `open.intent.${intent}`,
                 `native projects open for editing; \`${intent}\` needs the data pipeline`,
-                { details: { feature: `open.intent.${intent}` } },
             );
         }
         const opened = service.open(input.path);
@@ -126,7 +124,7 @@ export class OpenExcel {
     async save(workbook: Workbook | string, options: SaveOptions): Promise<SaveReport> {
         this.assertActive();
         if (options === undefined || typeof options.target !== 'string' || options.target.length === 0) {
-            throw new OpenExcelError('session/argument-invalid', '`save` needs a non-empty `target` path');
+            throw OpenExcelError.argumentInvalid('`save` needs a non-empty `target` path');
         }
         return service.save(this.handleOf(workbook), options.target, options.overwrite ?? false);
     }
@@ -155,7 +153,7 @@ export class OpenExcel {
     async range(workbook: Workbook | string, query: RangeQuery): Promise<RangeMatrix> {
         this.assertActive();
         if (query === undefined || typeof query.range !== 'string' || query.range.trim().length === 0) {
-            throw new OpenExcelError('session/argument-invalid', '`range` needs a non-empty A1 range such as `A1:C4`');
+            throw OpenExcelError.argumentInvalid('`range` needs a non-empty A1 range such as `A1:C4`');
         }
         return service.range(this.handleOf(workbook), query);
     }
@@ -170,7 +168,7 @@ export class OpenExcel {
     async find(workbook: Workbook | string, request: FindRequest): Promise<FindResult> {
         this.assertActive();
         if (request === undefined || typeof request.query !== 'string' || request.query.length === 0) {
-            throw new OpenExcelError('session/argument-invalid', '`find` needs a non-empty `query`');
+            throw OpenExcelError.argumentInvalid('`find` needs a non-empty `query`');
         }
         return service.find(this.handleOf(workbook), request);
     }
@@ -179,7 +177,7 @@ export class OpenExcel {
     async export(workbook: Workbook | string, options: ExportOptions): Promise<ExportReport> {
         this.assertActive();
         if (options === undefined || typeof options.target !== 'string' || options.target.length === 0) {
-            throw new OpenExcelError('session/argument-invalid', '`export` needs a non-empty `target` path');
+            throw OpenExcelError.argumentInvalid('`export` needs a non-empty `target` path');
         }
         return service.exportWorkbook(this.handleOf(workbook), options.format, options.target, options.overwrite ?? false);
     }
@@ -189,9 +187,11 @@ export class OpenExcel {
         this.assertActive();
         const format = options.format ?? 'svg';
         if (format !== 'svg') {
-            throw new OpenExcelError('format/unsupported', `\`${format}\` rendering is not available in this build`, {
-                details: { feature: `render.${format}`, format },
-            });
+            throw OpenExcelError.unsupportedFormat(
+                format,
+                `\`${format}\` rendering is not available in this build`,
+                { details: { feature: `render.${format}` } },
+            );
         }
         return service.render(this.handleOf(workbook), options);
     }
@@ -222,7 +222,7 @@ export class OpenExcel {
         const id = typeof workbook === 'string' ? workbook : workbook.id;
         const handle = this.workbookHandles.get(id);
         if (handle === undefined) {
-            throw new OpenExcelError('workbook/not-found', `workbook \`${id}\` is not open in this session`);
+            throw OpenExcelError.workbookNotOpen(id);
         }
         return handle;
     }
@@ -230,7 +230,7 @@ export class OpenExcel {
     /** @internal Throws once the session is gone. */
     assertActive(): void {
         if (this.closed) {
-            throw new OpenExcelError('session/disposed', 'the OpenExcel session has been disposed; create a new instance');
+            throw OpenExcelError.sessionDisposed('the OpenExcel session has been disposed; create a new instance');
         }
     }
 }
@@ -238,32 +238,33 @@ export class OpenExcel {
 function assertProjectPath(input: WorkbookInput): string {
     assertWorkbookInput(input);
     if (!('path' in input)) {
-        throw new OpenExcelError('capability/not-implemented', 'inspection needs a project path; in-memory packages are not supported yet', {
-            details: { feature: 'inspect.bytes' },
-        });
+        throw OpenExcelError.notImplemented(
+            'inspect.bytes',
+            'inspection needs a project path; in-memory packages are not supported yet',
+        );
     }
     return input.path;
 }
 
 function assertCellQuery(query: CellQuery): void {
     if (query === undefined || typeof query.address !== 'string' || query.address.trim().length === 0) {
-        throw new OpenExcelError('session/argument-invalid', '`cell` needs a non-empty A1 `address` such as `B4`');
+        throw OpenExcelError.argumentInvalid('`cell` needs a non-empty A1 `address` such as `B4`');
     }
 }
 
 function assertEditRequest(request: EditRequest): void {
     if (request === undefined || !Array.isArray(request.operations) || request.operations.length === 0) {
-        throw new OpenExcelError('session/argument-invalid', '`edit` needs a non-empty `operations` array');
+        throw OpenExcelError.argumentInvalid('`edit` needs a non-empty `operations` array');
     }
     if (
         request.expectedRevision !== undefined &&
         (!Number.isInteger(request.expectedRevision) || request.expectedRevision < 0)
     ) {
-        throw new OpenExcelError('session/argument-invalid', '`expectedRevision` must be a non-negative integer');
+        throw OpenExcelError.argumentInvalid('`expectedRevision` must be a non-negative integer');
     }
     for (const operation of request.operations) {
         if (typeof operation !== 'object' || operation === null || typeof operation.op !== 'string') {
-            throw new OpenExcelError('session/argument-invalid', 'each edit operation needs a string `op`');
+            throw OpenExcelError.argumentInvalid('each edit operation needs a string `op`');
         }
     }
 }
@@ -272,16 +273,16 @@ function assertWorkbookInput(input: WorkbookInput): void {
     const candidate = input as unknown as Record<string, unknown>;
     const present = (['path', 'bytes'] as const).filter((key) => candidate[key] !== undefined);
     if (present.length !== 1) {
-        throw new OpenExcelError('session/argument-invalid', 'WorkbookInput must contain exactly one of `path` or `bytes`');
+        throw OpenExcelError.argumentInvalid('WorkbookInput must contain exactly one of `path` or `bytes`');
     }
     const value = candidate[present[0]];
     if (present[0] === 'bytes') {
         if (!(value instanceof Uint8Array)) {
-            throw new OpenExcelError('session/argument-invalid', '`bytes` must be a Uint8Array');
+            throw OpenExcelError.argumentInvalid('`bytes` must be a Uint8Array');
         }
         return;
     }
     if (typeof value !== 'string' || value.length === 0) {
-        throw new OpenExcelError('session/argument-invalid', `\`${present[0]}\` must be a non-empty string`);
+        throw OpenExcelError.argumentInvalid(`\`${present[0]}\` must be a non-empty string`);
     }
 }

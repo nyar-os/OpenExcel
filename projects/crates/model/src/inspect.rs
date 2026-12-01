@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    error::ServiceError,
+    error::{ArgumentReason, ServiceError},
     model::{CellValue, ComputedState, Project, Sheet},
     reference::parse_reference,
 };
@@ -76,9 +76,11 @@ pub fn run(project: &Project, revision: u64, checks: Option<&[String]>) -> Resul
                 }
                 let Some(check) = CHECKS.iter().find(|check| check.eq_ignore_ascii_case(normalized))
                 else {
-                    return Err(ServiceError::argument(format!(
-                        "unknown check `{normalized}`; expected one of {}",
-                        CHECKS.join(", ")
+                    return Err(ServiceError::argument(ArgumentReason::unknown_value(
+                        "workbook.inspect",
+                        "check",
+                        normalized,
+                        CHECKS.join(", "),
                     )));
                 };
                 if !selected.contains(check) {

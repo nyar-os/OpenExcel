@@ -20,7 +20,7 @@ use document_formats::{
 };
 
 use crate::{
-    error::ServiceError,
+    error::{FormatInvalidReason, IoFailureReason, ServiceError},
     model::{
         BorderSpec, Cell, CellRange, CellStyle, CellStyleBorders, CellValue, ComputedState, DateSystem, Freeze, NamedRange,
         Project, Sheet, SheetColumn, SheetRow, SheetVisibility, Styles,
@@ -30,7 +30,8 @@ use crate::{
 
 /// Reads an XLSX/XLSM package into the project model.
 pub fn read_project(label: &str, bytes: &[u8], title: impl Into<String>) -> Result<Project, ServiceError> {
-    let workbook = import_xlsx_bytes(label, bytes).map_err(|error| ServiceError::invalid("xlsx", error.to_string()))?;
+    let workbook = import_xlsx_bytes(label, bytes)
+        .map_err(|error| ServiceError::invalid("xlsx", FormatInvalidReason::import_failed(error.to_string())))?;
     Ok(project_from_workbook(workbook, title))
 }
 
@@ -241,7 +242,8 @@ fn normalize_formula(source: &str) -> String {
 /// Writes the project as an XLSX package.
 pub fn write_package(project: &Project) -> Result<Vec<u8>, ServiceError> {
     let workbook = workbook_from_project(project);
-    export_xlsx_bytes(&workbook).map_err(|error| ServiceError::io(format!("failed to assemble the XLSX package: {error}")))
+    export_xlsx_bytes(&workbook)
+        .map_err(|error| ServiceError::io(IoFailureReason::assemble_failed(error.to_string())))
 }
 
 /// Maps the editable project back onto the format-native workbook.

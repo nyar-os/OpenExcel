@@ -9,7 +9,7 @@ use document_spreadsheet_formula::{LineEdit, NameTable};
 use serde_json::Value;
 
 use crate::{
-    error::ServiceError,
+    error::{ArgumentReason, ServiceError},
     model::{Cell, CellRange, NamedRange, Project, Sheet, SheetColumn},
     reference,
     shift::{self, Axis, Shift},
@@ -228,10 +228,7 @@ pub(crate) fn delete_range(project: &mut Project, operation: &Value) -> Result<C
         let (low, high, across_low, across_high) = band_span(merged, axis);
         let overlaps_band = across_low <= across_end && across_high >= across_start;
         if overlaps_band && low <= end && high >= start && !(low >= start && high <= end) {
-            return Err(ServiceError::argument(format!(
-                "`range.delete` cannot remove merged range `{}` that crosses the rectangle",
-                merged.reference()
-            )));
+            return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.delete", "remove", merged.reference())));
         }
     }
     sheet.cells.retain(|cell| {
@@ -280,9 +277,9 @@ fn required_rectangle(operation: &Value, op: &str) -> Result<CellRange, ServiceE
         .get("range")
         .and_then(Value::as_str)
         .and_then(reference::parse_range)
-        .ok_or_else(|| ServiceError::argument(format!("`{op}` needs an A1 range such as `A1:B2`")))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing(op, "range")))?;
     if !range.is_valid() || range.end_row > MAX_ROW || range.end_column > MAX_COLUMN {
-        return Err(ServiceError::argument(format!("range `{}` leaves the sheet grid", range.reference())));
+        return Err(ServiceError::argument(ArgumentReason::leaves_grid("range", range.reference())));
     }
     Ok(range)
 }
@@ -294,14 +291,14 @@ fn required_direction<'a>(operation: &'a Value, op: &str, first: &'a str, second
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| ServiceError::argument(format!("`{op}` needs a `shift` of `{first}` or `{second}`")))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::missing(op, "shift")))?;
     if value.eq_ignore_ascii_case(first) {
         return Ok(first);
     }
     if value.eq_ignore_ascii_case(second) {
         return Ok(second);
     }
-    Err(ServiceError::argument(format!("`{value}` is not a shift direction; `{op}` needs `{first}` or `{second}`")))
+    Err(ServiceError::argument(ArgumentReason::unknown_value(op, "shift", value, format!("`{first}` or `{second}`"))))
 }
 
 /// Line span and across span of a rectangle along an axis.
@@ -348,13 +345,10 @@ fn check_band_insert(
         across_low <= across_end && across_high >= across_start && low < at && high >= at
     };
     if let Some(merged) = sheet.merged.iter().find(|merged| merge_crosses(merged)) {
-        return Err(ServiceError::argument(format!(
-            "`range.insert` cannot insert through merged range `{}`",
-            merged.reference()
-        )));
+        return Err(ServiceError::argument(ArgumentReason::merged_conflict("range.insert", "insert through", merged.reference())));
     }
     if sheet.cells.iter().any(cell_overflows) || sheet.merged.iter().any(merge_overflows) {
-        return Err(ServiceError::argument(format!("`range.insert` would push content past {unit} {max}")));
+        return Err(ServiceError::argument(ArgumentReason::out_of_range("range.insert", "content", format!("past {unit} {max}"))));
     }
     if sheet.dimension.is_some_and(|rectangle| {
         let (_, high, _, _) = band_span(&rectangle, axis);
@@ -363,7 +357,7 @@ fn check_band_insert(
         let (_, high, _, _) = band_span(&rectangle, axis);
         overflows(high)
     }) {
-        return Err(ServiceError::argument(format!("`range.insert` would push the declared range past {unit} {max}")));
+        return Err(ServiceError::argument(ArgumentReason::out_of_range("range.insert", "declared range", format!("past {unit} {max}"))));
     }
     Ok(())
 }
@@ -398,10 +392,7 @@ fn check_swap_merges(merged: &[CellRange], axis: Axis, first: u32, second: u32, 
         };
         let touches = low <= first && first <= high || low <= second && second <= high;
         if touches && low != high {
-            return Err(ServiceError::argument(format!(
-                "`{op}` cannot move merged range `{}` across the other line",
-                range.reference()
-            )));
+            return Err(ServiceError::argument(ArgumentReason::merged_conflict(op, "move", range.reference())));
         }
     }
     Ok(())
@@ -589,7 +580,7 @@ fn required_position(operation: &Value, key: &str, op: &str, max: u32) -> Result
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| (1..=max).contains(value))
-        .ok_or_else(|| ServiceError::argument(format!("`{op}` needs a one-based `{key}` between 1 and {max}")))?;
+        .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range(op, key, format!("between 1 and {max}"))))?;
     Ok(value)
 }
 
@@ -599,16 +590,16 @@ fn required_column(operation: &Value, key: &str, op: &str) -> Result<u32, Servic
         Some(Value::Number(number)) => number
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| ServiceError::argument(format!("`{op}` needs a one-based `{key}` or a column letter")))?,
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::wrong_type(op, key, "a one-based number or a column letter")))?,
         Some(Value::String(text)) => reference::column_number(text.trim())
-            .ok_or_else(|| ServiceError::argument(format!("`{text}` is not a column letter such as `B`")))?,
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::not_a_reference(text, "a column letter such as `B`")))?,
         Some(_) => {
-            return Err(ServiceError::argument(format!("`{op}` needs a one-based `{key}` or a column letter")));
+            return Err(ServiceError::argument(ArgumentReason::wrong_type(op, key, "a one-based number or a column letter")));
         }
-        None => return Err(ServiceError::argument(format!("`{op}` needs a `{key}`"))),
+        None => return Err(ServiceError::argument(ArgumentReason::missing(op, key))),
     };
     if column == 0 || column > MAX_COLUMN {
-        return Err(ServiceError::argument(format!("`{op}` needs a `{key}` between 1 and {MAX_COLUMN}")));
+        return Err(ServiceError::argument(ArgumentReason::out_of_range(op, key, format!("between 1 and {MAX_COLUMN}"))));
     }
     Ok(column)
 }
@@ -621,14 +612,14 @@ fn count_of(operation: &Value) -> Result<u32, ServiceError> {
             .as_u64()
             .and_then(|count| u32::try_from(count).ok())
             .filter(|count| *count >= 1)
-            .ok_or_else(|| ServiceError::argument("`count` must be a positive integer")),
+            .ok_or_else(|| ServiceError::argument(ArgumentReason::out_of_range("a structural operation", "count", "a positive integer"))),
     }
 }
 
 /// Rejects a band that leaves the sheet grid instead of truncating it.
 fn ensure_band(start: u32, count: u32, max: u32, op: &str, unit: &str) -> Result<u32, ServiceError> {
     start.checked_add(count - 1).filter(|end| *end <= max).ok_or_else(|| {
-        ServiceError::argument(format!("`{op}` cannot fit {count} {unit}s starting at {start}; the sheet grid ends at {max}"))
+        ServiceError::argument(ArgumentReason::out_of_range(op, format!("{count} {unit}s"), format!("starting at {start}, ending at {max}")))
     })
 }
 
@@ -642,9 +633,7 @@ fn check_insert_rows(sheet: &Sheet, start: u32, count: u32) -> Result<(), Servic
         || sheet.auto_filter.is_some_and(|range| overflows(range.end_row))
         || sheet.freeze.is_some_and(|freeze| start <= freeze.rows && freeze.rows + count > MAX_ROW)
     {
-        return Err(ServiceError::argument(format!(
-            "inserting {count} rows before row {start} would push content past row {MAX_ROW}"
-        )));
+        return Err(ServiceError::argument(ArgumentReason::out_of_range("row.insert", "content", format!("past row {MAX_ROW} after inserting {count} rows before row {start}"))));
     }
     Ok(())
 }
@@ -659,9 +648,7 @@ fn check_insert_columns(sheet: &Sheet, start: u32, count: u32) -> Result<(), Ser
         || sheet.auto_filter.is_some_and(|range| overflows(range.end_column))
         || sheet.freeze.is_some_and(|freeze| start <= freeze.columns && freeze.columns + count > MAX_COLUMN)
     {
-        return Err(ServiceError::argument(format!(
-            "inserting {count} columns before column {start} would push content past column {MAX_COLUMN}"
-        )));
+        return Err(ServiceError::argument(ArgumentReason::out_of_range("column.insert", "content", format!("past column {MAX_COLUMN} after inserting {count} columns before column {start}"))));
     }
     Ok(())
 }
@@ -885,9 +872,7 @@ fn check_insert_names(
 ) -> Result<(), ServiceError> {
     let overflows = |value: u32| value >= start && value + count > max;
     if names.iter().any(|named| named.sheet == sheet && overflows(end_of(&named.range))) {
-        return Err(ServiceError::argument(format!(
-            "inserting {count} {unit}s before {unit} {start} would push a named range past {unit} {max}"
-        )));
+        return Err(ServiceError::argument(ArgumentReason::out_of_range("range.insert", "named range", format!("past {unit} {max} after inserting {count} {unit}s before {unit} {start}"))));
     }
     Ok(())
 }

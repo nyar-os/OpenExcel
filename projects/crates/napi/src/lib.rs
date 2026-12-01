@@ -21,7 +21,7 @@ use std::{
     time::Instant,
 };
 
-use open_excel_workbook::ServiceError;
+use open_excel_workbook::{ArgumentReason, ServiceError};
 use serde_json::{Value, json};
 use wae::{
     CallContext, Error, JsValue, Result, function, optional_string_prop, register_module,
@@ -34,12 +34,12 @@ fn fail(error: ServiceError) -> Error {
         .detail(json!({ "params": error.params_json() }))
 }
 
-fn argument_error(message: impl Into<String>) -> Error {
-    fail(ServiceError::argument(message))
+fn argument_error(reason: ArgumentReason) -> Error {
+    fail(ServiceError::argument(reason))
 }
 
 fn argument(ctx: &CallContext, index: usize) -> Result<JsValue> {
-    ctx.args().get(index).copied().ok_or_else(|| argument_error("a required argument is missing"))
+    ctx.args().get(index).copied().ok_or_else(|| argument_error(ArgumentReason::missing("binding", "argument")))
 }
 
 fn text(ctx: &CallContext, index: usize) -> Result<String> {
@@ -48,7 +48,7 @@ fn text(ctx: &CallContext, index: usize) -> Result<String> {
 
 fn handle(ctx: &CallContext, index: usize) -> Result<u64> {
     let raw = argument(ctx, index)?.as_i64()?;
-    u64::try_from(raw).map_err(|_| argument_error("the workbook handle must be a non-negative integer"))
+    u64::try_from(raw).map_err(|_| argument_error(ArgumentReason::out_of_range("binding", "handle", "a non-negative integer")))
 }
 
 fn respond(ctx: &CallContext, value: &Value) -> Result<JsValue> {
@@ -57,7 +57,7 @@ fn respond(ctx: &CallContext, value: &Value) -> Result<JsValue> {
 }
 
 fn parse_json(raw: &str) -> Result<Value> {
-    serde_json::from_str(raw).map_err(|error| argument_error(error.to_string()))
+    serde_json::from_str(raw).map_err(|error| argument_error(ArgumentReason::invalid_payload("arguments", error.to_string())))
 }
 
 /// Library version of the native binding.
@@ -114,7 +114,7 @@ fn workbook_inspect(ctx: CallContext) -> Result<JsValue> {
                 parsed
                     .as_array()
                     .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                    .ok_or_else(|| argument_error("`checks` must be a JSON array"))
+                    .ok_or_else(|| argument_error(ArgumentReason::wrong_type("workbook.inspect", "checks", "a JSON array")))
             })?;
             Some(names)
         }
@@ -261,7 +261,7 @@ impl IpcHandler for WorkbookIpcHandler {
             "workbook.open" => {
                 let path = value.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if path.is_empty() {
-                    return failure(id, "openError", argument_failure("an open request needs a project path"));
+                    return failure(id, "openError", argument_failure(ArgumentReason::missing("open", "path")));
                 }
                 match call_open(&path) {
                     Ok(result) => reply(id, "openResult", result),
@@ -271,7 +271,7 @@ impl IpcHandler for WorkbookIpcHandler {
             "workbook.save" => {
                 let path = value.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if path.is_empty() {
-                    return failure(id, "saveError", argument_failure("a save request needs a project path"));
+                    return failure(id, "saveError", argument_failure(ArgumentReason::missing("save", "path")));
                 }
                 let overwrite = value.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
                 match call_save(handle_of(&value), &path, overwrite) {
@@ -336,7 +336,7 @@ impl IpcHandler for WorkbookIpcHandler {
                 let format = value.get("format").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 let target = value.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 if format.is_empty() || target.is_empty() {
-                    return failure(id, "exportError", argument_failure("an export request needs a format and a target path"));
+                    return failure(id, "exportError", argument_failure(ArgumentReason::missing("export", "format and target")));
                 }
                 let overwrite = value.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
                 match call_export(handle_of(&value), &format, &target, overwrite) {
@@ -378,8 +378,8 @@ fn service_failure(error: ServiceError) -> Value {
     json!({ "code": error.code(), "message": error.message(), "params": error.params_json() })
 }
 
-fn argument_failure(message: &str) -> Value {
-    service_failure(ServiceError::argument(message))
+fn argument_failure(reason: ArgumentReason) -> Value {
+    service_failure(ServiceError::argument(reason))
 }
 
 fn call_create(request: &Value) -> std::result::Result<Value, Value> {
